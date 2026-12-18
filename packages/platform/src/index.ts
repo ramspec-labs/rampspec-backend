@@ -36,6 +36,8 @@ export * from "./delivery/service.js";
 export * from "./delivery/replay.js";
 export * from "./delivery/webhook.js";
 export * from "./webhooks/verify.js";
+export * from "./integrations/repositories.js";
+export * from "./integrations/github-webhook.js";
 export * from "./scheduler/service.js";
 export * from "./scheduler/lease-service.js";
 export * from "./security/rate-limit.js";
