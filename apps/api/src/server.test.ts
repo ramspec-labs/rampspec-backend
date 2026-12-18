@@ -363,6 +363,228 @@ describe("reference run API", () => {
     expect(body.components.objectStore?.ready).toBe(false);
   });
 
+  it("validates a correct scenario", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "rampspec-api-"));
+    directories.push(directory);
+    const started = await startApiServer({
+      dataFile: join(directory, "runs.json"),
+      port: 0,
+    });
+    servers.push(started.server);
+
+    const scenario = {
+      schemaVersion: "1.0.0",
+      id: "scenario.sep-1.discovery",
+      version: "1.0.0",
+      sep: "SEP-0001",
+      parameters: {},
+      safety: {
+        allowPubnet: false,
+        mutatesState: false,
+        requiresSecrets: true,
+        timeoutSeconds: 60,
+      },
+      steps: [{ id: "fetch-toml", adapter: "http.get" }],
+    };
+
+    const response = await fetch(`${started.url}/v1/scenarios/validate`, {
+      headers: {
+        "Content-Type": "application/json",
+        "X-RampSpec-Organization": ids.organization,
+      },
+      body: JSON.stringify(scenario),
+      method: "POST",
+    });
+    expect(response.status).toBe(200);
+    const result = (await response.json()) as { valid: boolean; diagnostics: unknown[] };
+    expect(result.valid).toBe(true);
+    expect(result.diagnostics).toHaveLength(0);
+  });
+
+  it("rejects scenario validation without organization header", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "rampspec-api-"));
+    directories.push(directory);
+    const started = await startApiServer({
+      dataFile: join(directory, "runs.json"),
+      port: 0,
+    });
+    servers.push(started.server);
+
+    const response = await fetch(`${started.url}/v1/scenarios/validate`, {
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ id: "scenario.test" }),
+      method: "POST",
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      title: "Request rejected",
+    });
+  });
+
+  it("validates multiple errors in a single response", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "rampspec-api-"));
+    directories.push(directory);
+    const started = await startApiServer({
+      dataFile: join(directory, "runs.json"),
+      port: 0,
+    });
+    servers.push(started.server);
+
+    const scenario = {
+      schemaVersion: "2.0.0",
+      id: "invalid",
+      version: "invalid",
+      sep: "INVALID",
+      parameters: "not-object",
+      safety: "not-object",
+      steps: [],
+    };
+
+    const response = await fetch(`${started.url}/v1/scenarios/validate`, {
+      headers: {
+        "Content-Type": "application/json",
+        "X-RampSpec-Organization": ids.organization,
+      },
+      body: JSON.stringify(scenario),
+      method: "POST",
+    });
+    expect(response.status).toBe(200);
+    const result = (await response.json()) as { valid: boolean; diagnostics: Array<{ severity: string }> };
+    expect(result.valid).toBe(false);
+    expect(result.diagnostics.length).toBeGreaterThan(1);
+    expect(result.diagnostics.every((d) => d.severity === "error")).toBe(true);
+  });
+
+  it("rejects semantic violation: mutating pubnet scenarios", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "rampspec-api-"));
+    directories.push(directory);
+    const started = await startApiServer({
+      dataFile: join(directory, "runs.json"),
+      port: 0,
+    });
+    servers.push(started.server);
+
+    const scenario = {
+      schemaVersion: "1.0.0",
+      id: "scenario.sep-1.discovery",
+      version: "1.0.0",
+      sep: "SEP-0001",
+      parameters: {},
+      safety: {
+        allowPubnet: true,
+        mutatesState: true,
+        requiresSecrets: false,
+        timeoutSeconds: 60,
+      },
+      steps: [{ id: "fetch-toml", adapter: "http.get" }],
+    };
+
+    const response = await fetch(`${started.url}/v1/scenarios/validate`, {
+      headers: {
+        "Content-Type": "application/json",
+        "X-RampSpec-Organization": ids.organization,
+      },
+      body: JSON.stringify(scenario),
+      method: "POST",
+    });
+    expect(response.status).toBe(200);
+    const result = (await response.json()) as {
+      valid: boolean;
+      diagnostics: Array<{ message: string }>;
+    };
+    expect(result.valid).toBe(false);
+    expect(result.diagnostics.some((d) => d.message.includes("policy review"))).toBe(
+      true
+    );
+  });
+
+  it("rejects duplicate step ids", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "rampspec-api-"));
+    directories.push(directory);
+    const started = await startApiServer({
+      dataFile: join(directory, "runs.json"),
+      port: 0,
+    });
+    servers.push(started.server);
+
+    const scenario = {
+      schemaVersion: "1.0.0",
+      id: "scenario.sep-1.discovery",
+      version: "1.0.0",
+      sep: "SEP-0001",
+      parameters: {},
+      safety: {
+        allowPubnet: false,
+        mutatesState: false,
+        requiresSecrets: true,
+        timeoutSeconds: 60,
+      },
+      steps: [
+        { id: "fetch", adapter: "http.get" },
+        { id: "fetch", adapter: "json.parse" },
+      ],
+    };
+
+    const response = await fetch(`${started.url}/v1/scenarios/validate`, {
+      headers: {
+        "Content-Type": "application/json",
+        "X-RampSpec-Organization": ids.organization,
+      },
+      body: JSON.stringify(scenario),
+      method: "POST",
+    });
+    expect(response.status).toBe(200);
+    const result = (await response.json()) as {
+      valid: boolean;
+      diagnostics: Array<{ message: string }>;
+    };
+    expect(result.valid).toBe(false);
+    expect(result.diagnostics.some((d) => d.message.includes("Duplicate"))).toBe(
+      true
+    );
+  });
+
+  it("rejects payload exceeding size budget", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "rampspec-api-"));
+    directories.push(directory);
+    const started = await startApiServer({
+      dataFile: join(directory, "runs.json"),
+      port: 0,
+    });
+    servers.push(started.server);
+
+    const largeScenario = {
+      schemaVersion: "1.0.0",
+      id: "scenario.sep-1.discovery",
+      version: "1.0.0",
+      sep: "SEP-0001",
+      parameters: { data: "x".repeat(1000000) },
+      safety: {
+        allowPubnet: false,
+        mutatesState: false,
+        requiresSecrets: true,
+        timeoutSeconds: 60,
+      },
+      steps: [{ id: "fetch-toml", adapter: "http.get" }],
+    };
+
+    const response = await fetch(`${started.url}/v1/scenarios/validate`, {
+      headers: {
+        "Content-Type": "application/json",
+        "X-RampSpec-Organization": ids.organization,
+      },
+      body: JSON.stringify(largeScenario),
+      method: "POST",
+    });
+    expect(response.status).toBe(413);
+    expect(await response.json()).toMatchObject({
+      title: "Payload Too Large",
+      status: 413,
+    });
+  });
+
   it("emits privacy-safe structured request logs without sensitive fields", async () => {
     const directory = await mkdtemp(join(tmpdir(), "rampspec-api-"));
     directories.push(directory);

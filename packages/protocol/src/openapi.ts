@@ -96,6 +96,14 @@ export const openApiDocument = {
         required: true,
         schema: { $ref: "#/components/schemas/SecretReferenceId" },
       },
+      SuiteLockHashPathId: {
+        description:
+          "SHA256 hash of the suite lock (64 hex characters) identifying the specific composition of scenarios and rule packs.",
+        in: "path",
+        name: "lockHash",
+        required: true,
+        schema: { pattern: "^[0-9a-f]{64}$", type: "string" },
+      },
       SessionPathId: {
         in: "path",
         name: "sessionId",
@@ -498,6 +506,50 @@ export const openApiDocument = {
         pattern:
           "^session_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         type: "string",
+      },
+      SuiteId: {
+        pattern:
+          "^suite_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        type: "string",
+      },
+      SuiteLock: {
+        additionalProperties: false,
+        properties: {
+          extensions: { additionalProperties: true, type: "object" },
+          lockHash: { pattern: "^[0-9a-f]{64}$", type: "string" },
+          rulePacks: {
+            additionalProperties: {
+              pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+              type: "string",
+            },
+            minProperties: 1,
+            type: "object",
+          },
+          scenarios: {
+            additionalProperties: {
+              pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+              type: "string",
+            },
+            minProperties: 1,
+            type: "object",
+          },
+          schemaVersion: { const: "1.0.0", type: "string" },
+          suiteId: { $ref: "#/components/schemas/SuiteId" },
+          suiteVersion: {
+            pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+            type: "string",
+          },
+        },
+        required: [
+          "schemaVersion",
+          "suiteId",
+          "suiteVersion",
+          "rulePacks",
+          "scenarios",
+          "lockHash",
+        ],
+        title: "RampSpec Suite Lock",
+        type: "object",
       },
       SessionRevocation: {
         additionalProperties: false,
@@ -1751,6 +1803,27 @@ export const openApiDocument = {
         tags: ["Targets"],
       },
     },
+    "/v1/suite-locks/{lockHash}": {
+      get: {
+        operationId: "resolveSuiteLock",
+        parameters: [
+          ...protectedOperationParameters,
+          { $ref: "#/components/parameters/SuiteLockHashPathId" },
+        ],
+        responses: {
+          "200": jsonResponse(
+            "Suite lock with complete rule and scenario versions.",
+            { $ref: "#/components/schemas/SuiteLock" },
+          ),
+          "400": { $ref: "#/components/responses/Problem" },
+          "401": { $ref: "#/components/responses/Problem" },
+          "403": { $ref: "#/components/responses/Problem" },
+          "404": { $ref: "#/components/responses/Problem" },
+        },
+        summary: "Resolve a suite lock by hash",
+        tags: ["Suite Locks"],
+      },
+    },
   },
   security: [{ bearerAuth: [] }],
   servers: [{ url: "https://api.rampspec.dev" }],
@@ -1775,6 +1848,10 @@ export const openApiDocument = {
     {
       description: "A constrained, durable SEP-1 reviewer workflow.",
       name: "Reference runs",
+    },
+    {
+      description: "Resolve suite locks to their complete specifications.",
+      name: "Suite Locks",
     },
   ],
 } as const;

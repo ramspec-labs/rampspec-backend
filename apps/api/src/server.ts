@@ -21,6 +21,7 @@ import {
   readiness,
   RunQuotaManager,
   RunService,
+  validateScenario,
   type CapabilityProbe,
   type GeneratedReport,
   type HealthCheck,
@@ -31,12 +32,14 @@ import {
   type RunRepository,
   type SafeActorClass,
   type TargetAddressResolver,
+  type SuiteLockService,
 } from "../../../packages/platform/src/index.js";
 
 const version = "0.1.0";
 export const defaultBodyBudgets = {
   health: 0,
   runs: 32_768,
+  scenarios: 32_768,
   version: 0,
   webhook: 65_536,
   verification: 16_384,
@@ -353,9 +356,11 @@ export function createApiHandler(
     readonly metricsSecret?: string;
     readonly onLog?: (log: RequestLogEntry) => void;
     readonly readinessChecks?: readonly HealthCheck[];
+    readonly suiteLockService?: SuiteLockService;
   } = {},
 ) {
   const metrics = options.metrics ?? defaultMetrics;
+  const suiteLockService = options.suiteLockService;
   return async (
     request: IncomingMessage,
     response: ServerResponse,
@@ -460,6 +465,20 @@ export function createApiHandler(
         response.end(metrics.toPrometheusText());
         return;
       }
+      if (request.method === "POST" && url.pathname === "/v1/scenarios/validate") {
+        routeTemplate = "/v1/scenarios/validate";
+        actorClass = "authenticated";
+        metrics.increment("api_requests_total", {
+          operation: "scenarios_validate",
+        });
+        const organizationId = request.headers["x-rampspec-organization"];
+        if (typeof organizationId !== "string")
+          throw new Error("X-RampSpec-Organization is required.");
+        const body = await readJson(request, defaultBodyBudgets.scenarios);
+        const result = validateScenario(body);
+        sendJson(response, 200, result);
+        return;
+      }
       if (request.method === "POST" && url.pathname === "/v1/reference-runs") {
         routeTemplate = "/v1/reference-runs";
         actorClass = "authenticated";
@@ -519,6 +538,42 @@ export function createApiHandler(
         } else {
           sendJson(response, 200, record);
         }
+        return;
+      }
+      const matchLock = /^\/v1\/suite-locks\/([0-9a-f]{64})$/u.exec(
+        url.pathname,
+      );
+      if (request.method === "GET" && matchLock?.[1]) {
+        routeTemplate = "/v1/suite-locks/{lockHash}";
+        actorClass = "authenticated";
+        metrics.increment("api_requests_total", {
+          operation: "suite_locks_resolve",
+        });
+
+        if (!suiteLockService) {
+          throw new Error("Suite lock service not configured.");
+        }
+
+        const organizationId = request.headers["x-rampspec-organization"];
+        if (typeof organizationId !== "string")
+          throw new Error("X-RampSpec-Organization is required.");
+
+        const lockHash = matchLock[1];
+        const lock = await suiteLockService.resolveLock(
+          organizationId as OpaqueId<"organization">,
+          lockHash,
+        );
+
+        if (!lock) {
+          sendJson(response, 404, {
+            status: 404,
+            title: "Suite lock not found",
+            type: "https://rampspec.dev/problems/suite-lock-not-found",
+          });
+          return;
+        }
+
+        sendJson(response, 200, lock);
         return;
       }
       routeTemplate = "not_found";
