@@ -1,10 +1,15 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  knownNetworkPassphrases,
+  ReloadableConfig,
+} from "../../../packages/platform/src/index.js";
+import {
   JsonRunRepository,
+  readConfigFile,
   ReferenceRunExecutor,
   startApiServer,
 } from "./server.js";
@@ -393,5 +398,70 @@ describe("reference run API", () => {
     expect(firstLog).not.toHaveProperty("headers");
     expect(firstLog).not.toHaveProperty("token");
     expect(firstLog).not.toHaveProperty("targetOrigin");
+  });
+});
+
+describe("configuration reload on SIGHUP", () => {
+  const environment = {
+    APP_ENV: "test",
+    APP_NAME: "api",
+    APP_PORT: "3000",
+    DATABASE_URL: "postgresql://rampspec@database.example.test/rampspec",
+    EVIDENCE_BUCKET: "rampspec-evidence",
+    GITHUB_APP_ID: "12345",
+    GITHUB_PRIVATE_KEY_REF: "vault://github/private-key",
+    KMS_KEY_ID: "rampspec-test-key",
+    KMS_PROVIDER: "vault",
+    OBJECT_STORAGE_BUCKET: "rampspec-artifacts",
+    OBJECT_STORAGE_ENDPOINT: "https://objects.example.test",
+    OIDC_CLIENT_ID: "rampspec-test",
+    OIDC_CLIENT_SECRET_REF: "vault://oidc/client-secret",
+    OIDC_ISSUER: "https://identity.example.test",
+    OTEL_EXPORTER_OTLP_ENDPOINT: "https://telemetry.example.test",
+    REDIS_URL: "rediss://redis.example.test:6379",
+    STELLAR_HORIZON_URL: "https://horizon-testnet.stellar.org",
+    STELLAR_NETWORK: "testnet",
+    STELLAR_NETWORK_PASSPHRASE: knownNetworkPassphrases.testnet,
+    STELLAR_RPC_URL: "https://soroban-testnet.stellar.org",
+  };
+
+  it("applies the file, survives bad input, and stops when closed", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "rampspec-api-"));
+    directories.push(directory);
+    const file = join(directory, "api.env");
+    const readEnvironment = () => readConfigFile(file, environment);
+    await writeFile(file, "OIDC_CLIENT_ID=first\n");
+    const config = new ReloadableConfig("api", await readEnvironment());
+    let notify: (outcome: string) => void = () => undefined;
+    const before = process.listenerCount("SIGHUP");
+    const started = await startApiServer({
+      configReload: {
+        config,
+        onResult: ({ outcome }) => notify(outcome),
+        readEnvironment,
+      },
+      dataFile: join(directory, "runs.json"),
+      port: 0,
+    });
+    servers.push(started.server);
+    const hangup = () =>
+      new Promise<string>((resolve) => {
+        notify = resolve;
+        process.emit("SIGHUP");
+      });
+
+    await writeFile(file, "OIDC_CLIENT_ID=second\n");
+    await expect(hangup()).resolves.toBe("applied");
+    expect(config.current.config.OIDC_CLIENT_ID).toBe("second");
+
+    await writeFile(file, "OIDC_ISSUER=not-a-url\n");
+    await expect(hangup()).resolves.toBe("invalid");
+    await rm(file);
+    await expect(hangup()).resolves.toBe("source_unavailable");
+    expect(config.current.config.OIDC_CLIENT_ID).toBe("second");
+    expect((await fetch(`${started.url}/health`)).status).toBe(200);
+
+    await new Promise<void>((resolve) => started.server.close(() => resolve()));
+    expect(process.listenerCount("SIGHUP")).toBe(before);
   });
 });

@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { knownNetworkPassphrases } from "../../domain/src/index.js";
+import { defaultMetrics, type Metrics } from "./observability/metrics.js";
 
 export const applicationNames = [
   "api",
@@ -62,7 +63,7 @@ const configSchema = z.object({
   WEBHOOK_SIGNING_SECRET_REF: secretReference.optional(),
 });
 
-type RuntimeConfig = z.infer<typeof configSchema>;
+export type RuntimeConfig = z.infer<typeof configSchema>;
 
 const requiredByApplication: Readonly<
   Record<ApplicationName, readonly (keyof RuntimeConfig)[]>
@@ -350,6 +351,178 @@ export function loadConfig(
   validateNetwork(config);
   validateProduction(config);
   return Object.freeze(config);
+}
+
+/**
+ * Keys that define process identity, the network, or where durable state
+ * lives. Changing one in a running process would split work between the old
+ * and new values, so a reload that touches them is refused.
+ */
+export const restartRequiredConfigKeys = [
+  "APP_ENV",
+  "APP_NAME",
+  "APP_PORT",
+  "DATABASE_URL",
+  "EVIDENCE_BUCKET",
+  "KMS_KEY_ID",
+  "KMS_PROVIDER",
+  "OBJECT_STORAGE_BUCKET",
+  "RUNNER_MODE",
+  "STELLAR_CUSTOM_NETWORK_ID",
+  "STELLAR_NETWORK",
+  "STELLAR_NETWORK_PASSPHRASE",
+] as const satisfies readonly (keyof RuntimeConfig)[];
+
+export interface ConfigSnapshot {
+  readonly config: Readonly<RuntimeConfig>;
+  /** Starts at 1 and increases by one for every applied reload. */
+  readonly revision: number;
+}
+
+/**
+ * Applies a new configuration to one component. It is called again with the
+ * previous configuration when a later component fails, so it must be safe to
+ * call repeatedly.
+ */
+export type ConfigApplier = (
+  config: Readonly<RuntimeConfig>,
+) => Promise<void> | void;
+
+export type ConfigReloadOutcome =
+  | "applied"
+  | "apply_failed"
+  | "invalid"
+  | "restart_required"
+  | "rollback_failed"
+  | "stale_revision"
+  | "unchanged";
+
+export interface ConfigReloadResult {
+  /** Names of the changed keys. Values are never reported. */
+  readonly changedKeys: readonly string[];
+  readonly outcome: ConfigReloadOutcome;
+  /** Revision in effect after the reload attempt. */
+  readonly revision: number;
+}
+
+/**
+ * Holds the active configuration and replaces it only after the complete new
+ * configuration validates and every applier accepts it. Any other outcome
+ * leaves the active snapshot untouched. Reloads run one at a time.
+ */
+export class ReloadableConfig {
+  private active: ConfigSnapshot;
+  private readonly appliers: readonly ConfigApplier[];
+  private readonly metrics: Metrics;
+  private pending: Promise<unknown> = Promise.resolve();
+
+  public constructor(
+    private readonly application: ApplicationName,
+    environment: NodeJS.ProcessEnv,
+    options: {
+      readonly appliers?: readonly ConfigApplier[];
+      readonly metrics?: Metrics;
+    } = {},
+  ) {
+    this.active = Object.freeze({
+      config: loadConfig(application, environment),
+      revision: 1,
+    });
+    this.appliers = [...(options.appliers ?? [])];
+    this.metrics = options.metrics ?? defaultMetrics;
+  }
+
+  public get current(): ConfigSnapshot {
+    return this.active;
+  }
+
+  /**
+   * Validate and apply `environment`. Pass `expectedRevision` to refuse the
+   * reload when another one was applied since the caller read `current`.
+   */
+  public reload(
+    environment: NodeJS.ProcessEnv,
+    options: { readonly expectedRevision?: number } = {},
+  ): Promise<ConfigReloadResult> {
+    // Copy now: the caller may change the object while this reload waits.
+    const candidate = { ...environment };
+    const operation = this.pending.then(async () => {
+      const result = await this.attempt(candidate, options.expectedRevision);
+      this.metrics.increment("config_reloads_total", {
+        application: this.application,
+        outcome: result.outcome,
+      });
+      return result;
+    });
+    this.pending = operation.catch(() => undefined);
+    return operation;
+  }
+
+  private async attempt(
+    environment: NodeJS.ProcessEnv,
+    expectedRevision: number | undefined,
+  ): Promise<ConfigReloadResult> {
+    const previous = this.active;
+    const result = (
+      outcome: ConfigReloadOutcome,
+      changedKeys: readonly string[] = [],
+    ): ConfigReloadResult =>
+      Object.freeze({
+        changedKeys: Object.freeze([...changedKeys]),
+        outcome,
+        revision: this.active.revision,
+      });
+
+    if (
+      expectedRevision !== undefined &&
+      expectedRevision !== previous.revision
+    ) {
+      return result("stale_revision");
+    }
+    let config: Readonly<RuntimeConfig>;
+    try {
+      config = loadConfig(this.application, environment);
+    } catch {
+      // Validation errors can quote configured values; report only the outcome.
+      return result("invalid");
+    }
+
+    const changedKeys = (
+      Object.keys(configSchema.shape) as (keyof RuntimeConfig)[]
+    ).filter((key) => config[key] !== previous.config[key]);
+    if (changedKeys.length === 0) return result("unchanged");
+    const restartKeys = changedKeys.filter((key) =>
+      (restartRequiredConfigKeys as readonly string[]).includes(key),
+    );
+    if (restartKeys.length > 0) return result("restart_required", restartKeys);
+
+    for (const [index, apply] of this.appliers.entries()) {
+      try {
+        await apply(config);
+      } catch {
+        // The failed applier may be half-applied, so roll it back as well.
+        const restored = await this.rollBack(index, previous.config);
+        return result(restored ? "apply_failed" : "rollback_failed", changedKeys);
+      }
+    }
+    this.active = Object.freeze({ config, revision: previous.revision + 1 });
+    return result("applied", changedKeys);
+  }
+
+  private async rollBack(
+    lastIndex: number,
+    config: Readonly<RuntimeConfig>,
+  ): Promise<boolean> {
+    let restored = true;
+    for (const apply of this.appliers.slice(0, lastIndex + 1).reverse()) {
+      try {
+        await apply(config);
+      } catch {
+        restored = false;
+      }
+    }
+    return restored;
+  }
 }
 
 export { knownNetworkPassphrases };

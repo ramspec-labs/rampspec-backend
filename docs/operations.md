@@ -195,3 +195,43 @@ A scheduled job runs under an exclusive lease (`rampspec.scheduler_leases`, one 
 - **Authorization:** lease acquisition, renewal, and release require the `schedule.lease` action in the caller's organization; cross-tenant renewal or release is denied. Treat the lease token as a credential: never log it or expose it outside the owning scheduler.
 - **Observability:** the scheduler emits `lease.acquired`, `lease.renewed`, `lease.renewal_failed`, `lease.expired`, `lease.released`, `job.completed`, and `job.aborted` events. A `job.aborted` event with reason `lease_lost` means a job was fenced off; investigate duplicate scheduler instances or a TTL shorter than the job's renewal cadence.
 - **Expiry reaping:** expired rows are inert and are replaced on the next acquisition for the same schedule; `scheduler_leases_expires_at_idx` supports reaping them in bulk.
+
+## Configuration hot reload
+
+Set `RAMPSPEC_CONFIG_FILE` to an env file to let the API reload configuration
+without a restart. The file is overlaid on the process environment, and its
+values win. Edit the file, then send `SIGHUP` to the process. The complete
+configuration is validated first and replaced only if everything succeeds;
+otherwise the previous configuration stays active.
+
+Each reload logs one `config.reload` line and increments
+`config_reloads_total{application,outcome}`:
+
+- `applied`, `unchanged`: the running configuration matches the file.
+- `invalid`, `source_unavailable`: the file was rejected or unreadable.
+- `restart_required`: a listed key defines identity, network, or durable
+  storage (`restartRequiredConfigKeys`). Restart the process to change it.
+- `apply_failed`: a component refused the change and was rolled back.
+- `rollback_failed`: a component could not be restored. Restart the process.
+
+Logs name changed keys but never include values. Components that hold
+connections or clients must register a `ConfigApplier` to pick up changes;
+code that reads `ReloadableConfig.current` sees them on its next read.
+
+## Evidence downloads
+
+Stored evidence is read through `readVerifiedArtifact`, which returns content
+only when its size and SHA-256 match the values recorded at capture.
+`evidence_artifact_reads_total{outcome}` counts results; alert on
+`checksum_mismatch` and `size_mismatch`, and preserve the object for
+investigation.
+
+`issueEvidenceDownloadGrant` returns a signed bearer token for one actor,
+tenant, and artifact. It lasts 30–900 seconds (default 300), never outlives
+the artifact's retention, and expires exclusively. `downloadEvidence` checks
+the grant, the actor's current permissions, and content integrity, and writes
+an `evidence.download` audit event before returning content. A grant can be
+used again until it expires so interrupted downloads can be retried. Callers
+get the same `evidence-download-denied` response for every failure; the audit
+event holds the reason. Use a random signing secret of at least 32 bytes.
+Rotating it invalidates outstanding grants. Never log tokens.

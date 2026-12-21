@@ -5,7 +5,10 @@ import {
   getConfigurationProvenance,
   knownNetworkPassphrases,
   loadConfig,
+  ReloadableConfig,
+  restartRequiredConfigKeys,
 } from "./config.js";
+import { Metrics } from "./observability/metrics.js";
 
 function validEnvironment(
   application: (typeof applicationNames)[number],
@@ -151,5 +154,150 @@ describe("application configuration", () => {
     expect(serialized).not.toContain("vault://github/private-key");
     expect(serialized).not.toContain("vault://oidc/client-secret");
     expect(serialized).not.toContain("database.example.test");
+  });
+});
+
+describe("configuration hot reload", () => {
+  const base = validEnvironment("api");
+  const next = { ...base, REDIS_URL: "rediss://redis-2.example.test:6379" };
+
+  it("applies a valid change atomically", async () => {
+    const metrics = new Metrics();
+    const seen: (string | undefined)[] = [];
+    const config = new ReloadableConfig("api", base, {
+      appliers: [
+        (candidate) => {
+          seen.push(candidate.REDIS_URL);
+          expect(config.current.revision).toBe(1);
+        },
+      ],
+      metrics,
+    });
+    const before = config.current;
+
+    await expect(config.reload(next)).resolves.toEqual({
+      changedKeys: ["REDIS_URL"],
+      outcome: "applied",
+      revision: 2,
+    });
+    expect(seen).toEqual([next.REDIS_URL]);
+    expect(config.current.config.REDIS_URL).toBe(next.REDIS_URL);
+    expect(before.config.REDIS_URL).toBe(base.REDIS_URL);
+    expect(metrics.toPrometheusText()).toContain("outcome=applied");
+  });
+
+  it("treats a repeated reload as unchanged without calling appliers", async () => {
+    let calls = 0;
+    const config = new ReloadableConfig("api", base, {
+      appliers: [() => void (calls += 1)],
+    });
+    await config.reload(next);
+    await expect(config.reload(next)).resolves.toEqual({
+      changedKeys: [],
+      outcome: "unchanged",
+      revision: 2,
+    });
+    expect(calls).toBe(1);
+  });
+
+  it("keeps the active snapshot when validation fails, without quoting values", async () => {
+    const config = new ReloadableConfig("api", base);
+    const before = config.current;
+    for (const invalid of [
+      { ...next, OIDC_CLIENT_SECRET: "raw-secret-value" },
+      { ...next, REDIS_URL: "http://user:pass@redis.example.test" },
+      { ...next, STELLAR_NETWORK: "pubnet" },
+      {},
+    ]) {
+      const result = await config.reload(invalid);
+      expect(result).toEqual({
+        changedKeys: [],
+        outcome: "invalid",
+        revision: 1,
+      });
+    }
+    expect(config.current).toBe(before);
+  });
+
+  it("requires a restart for network, identity, and storage keys", () => {
+    expect(restartRequiredConfigKeys).toEqual(
+      expect.arrayContaining(["APP_ENV", "DATABASE_URL", "STELLAR_NETWORK"]),
+    );
+  });
+
+  it("refuses the whole reload when any restart-only key changes", async () => {
+    const config = new ReloadableConfig("api", base);
+    await expect(
+      config.reload({
+        ...next,
+        DATABASE_URL: "postgresql://rampspec@other.example.test/rampspec",
+      }),
+    ).resolves.toEqual({
+      changedKeys: ["DATABASE_URL"],
+      outcome: "restart_required",
+      revision: 1,
+    });
+    expect(config.current.config.REDIS_URL).toBe(base.REDIS_URL);
+  });
+
+  it("rolls back applied components in reverse when a later one fails", async () => {
+    const calls: string[] = [];
+    const record =
+      (name: string, failFor?: string) =>
+      (candidate: { readonly REDIS_URL?: string | undefined }) => {
+        const value = candidate.REDIS_URL === next.REDIS_URL ? "new" : "old";
+        calls.push(`${name}:${value}`);
+        if (value === failFor) throw new Error("rediss://secret");
+      };
+    const config = new ReloadableConfig("api", base, {
+      appliers: [record("a"), record("b", "new"), record("c")],
+    });
+    await expect(config.reload(next)).resolves.toEqual({
+      changedKeys: ["REDIS_URL"],
+      outcome: "apply_failed",
+      revision: 1,
+    });
+    expect(calls).toEqual(["a:new", "b:new", "b:old", "a:old"]);
+    expect(config.current.config.REDIS_URL).toBe(base.REDIS_URL);
+  });
+
+  it("reports a failed rollback and still restores the other components", async () => {
+    const restored: string[] = [];
+    const config = new ReloadableConfig("api", base, {
+      appliers: [
+        (candidate) => void restored.push(String(candidate.REDIS_URL)),
+        () => Promise.reject(new Error("unavailable")),
+      ],
+    });
+    await expect(config.reload(next)).resolves.toMatchObject({
+      outcome: "rollback_failed",
+      revision: 1,
+    });
+    expect(restored).toEqual([next.REDIS_URL, base.REDIS_URL]);
+  });
+
+  it("serializes reloads and rejects a stale expected revision", async () => {
+    const config = new ReloadableConfig("api", base);
+    const { revision } = config.current;
+    const results = await Promise.all([
+      config.reload(next, { expectedRevision: revision }),
+      config.reload(
+        { ...base, OIDC_CLIENT_ID: "other" },
+        { expectedRevision: revision },
+      ),
+    ]);
+    expect(results.map(({ outcome }) => outcome)).toEqual([
+      "applied",
+      "stale_revision",
+    ]);
+    expect(config.current.config.REDIS_URL).toBe(next.REDIS_URL);
+  });
+
+  it("ignores changes made to the environment after the call", async () => {
+    const config = new ReloadableConfig("api", base);
+    const candidate = { ...next };
+    const pending = config.reload(candidate);
+    candidate.REDIS_URL = "invalid";
+    await expect(pending).resolves.toMatchObject({ outcome: "applied" });
   });
 });
