@@ -45,6 +45,13 @@ export function validateRestore(manifest: BackupManifest): void {
   }
 }
 
+/** Refuse restore targets whose name suggests a production environment. */
+export function assertIsolatedRestoreTarget(target: string): void {
+  if (/prod|live/iu.test(target)) {
+    throw new Error("Restore verification cannot target production environments.");
+  }
+}
+
 export interface VerifyRestoreOptions {
   readonly clock?: () => Date;
   readonly isolatedTarget?: string;
@@ -56,12 +63,7 @@ export async function verifyRestoreCommand(
   options: VerifyRestoreOptions = {},
 ): Promise<RestoreVerificationReport> {
   const isolatedTarget = options.isolatedTarget ?? "isolated_verification_target";
-  if (
-    isolatedTarget.toLowerCase().includes("prod") ||
-    isolatedTarget.toLowerCase().includes("live")
-  ) {
-    throw new Error("Restore verification cannot target production environments.");
-  }
+  assertIsolatedRestoreTarget(isolatedTarget);
 
   // Validate backup manifest checksum and keys
   validateRestore(manifest);

@@ -48,6 +48,17 @@ export * from "./observability/metrics.js";
 export * from "./observability/filter.js";
 export * from "./operations/health.js";
 export * from "./operations/backup.js";
+export {
+  PointInTimeRestoreRehearsal,
+  restoreRehearsalLimits,
+  selectBaseBackup,
+  type BaseBackup,
+  type PointInTimeRestoreDriver,
+  type RestoreCheckpoint,
+  type RestoreRehearsalFailure,
+  type RestoreRehearsalReport,
+  type RestoreRehearsalRequest,
+} from "./operations/recovery.js";
 export * from "./operations/retention.js";
 export * from "./operations/reference-run-cleanup.js";
 export * from "./auth/sessions.js";
