@@ -9,6 +9,7 @@ import {
 import type { Socket } from "node:net";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { parseEnv } from "node:util";
 
 import type { OpaqueId } from "../../../packages/domain/src/index.js";
 import {
@@ -19,9 +20,11 @@ import {
   probeTarget,
   QuotaExceededError,
   readiness,
+  ReloadableConfig,
   RunQuotaManager,
   RunService,
   type CapabilityProbe,
+  type ConfigReloadResult,
   type GeneratedReport,
   type HealthCheck,
   type Metrics,
@@ -619,8 +622,45 @@ export class GracefulServerManager {
   }
 }
 
+export interface ConfigReloadOptions {
+  readonly config: ReloadableConfig;
+  readonly onResult?: (
+    result: ConfigReloadResult | { readonly outcome: "source_unavailable" },
+  ) => void;
+  /** Reads the complete candidate environment for one reload. */
+  readonly readEnvironment: () => Promise<NodeJS.ProcessEnv>;
+}
+
+/** Overlay an env file on the process environment; the file wins. */
+export async function readConfigFile(
+  filePath: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): Promise<NodeJS.ProcessEnv> {
+  return { ...environment, ...parseEnv(await readFile(filePath, "utf8")) };
+}
+
+/** Reload configuration on SIGHUP until the server closes. */
+function reloadConfigOnHangup(
+  server: Server,
+  options: ConfigReloadOptions,
+): void {
+  const onHangup = (): void => {
+    void options
+      .readEnvironment()
+      .then(
+        (environment) => options.config.reload(environment),
+        // The file error can reveal paths, so report the outcome only.
+        () => ({ outcome: "source_unavailable" }) as const,
+      )
+      .then((result) => options.onResult?.(result));
+  };
+  process.on("SIGHUP", onHangup);
+  server.once("close", () => process.off("SIGHUP", onHangup));
+}
+
 export async function startApiServer(
   options: {
+    readonly configReload?: ConfigReloadOptions;
     readonly dataFile?: string;
     readonly executor?: ReferenceRunExecutor;
     readonly host?: string;
@@ -697,6 +737,7 @@ export async function startApiServer(
       () => resolveListen(),
     );
   });
+  if (options.configReload) reloadConfigOnHangup(server, options.configReload);
   const address = server.address();
   if (!address || typeof address === "string")
     throw new Error("API server address is unavailable.");
@@ -711,7 +752,20 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-  startApiServer()
+  const configFile = process.env.RAMPSPEC_CONFIG_FILE;
+  const start = async () => {
+    if (!configFile) return startApiServer();
+    const readEnvironment = () => readConfigFile(configFile);
+    return startApiServer({
+      configReload: {
+        config: new ReloadableConfig("api", await readEnvironment()),
+        onResult: (result) =>
+          console.log(JSON.stringify({ event: "config.reload", ...result })),
+        readEnvironment,
+      },
+    });
+  };
+  start()
     .then(({ url }) => console.log(`RampSpec API listening on ${url}`))
     .catch((error: unknown) => {
       console.error(error);

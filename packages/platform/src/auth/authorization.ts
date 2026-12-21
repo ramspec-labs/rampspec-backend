@@ -128,6 +128,11 @@ export interface ServiceAccountActor {
 
 export type AuthorizationActor = ServiceAccountActor | UserActor;
 
+/** Stable identifier of an actor, used to bind grants and audit records. */
+export function authorizationActorId(actor: AuthorizationActor): string {
+  return actor.kind === "user" ? actor.userId : actor.serviceAccountId;
+}
+
 export interface EmergencyGrant {
   readonly action: Action;
   readonly approvedByUserId: string;
