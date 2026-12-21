@@ -29,6 +29,7 @@ export * from "./execution/request.js";
 export * from "./execution/response.js";
 export * from "./evidence/capture.js";
 export * from "./evidence/access.js";
+export * from "./evidence/object-store.js";
 export * from "./reports/generate.js";
 export * from "./reports/sign.js";
 export * from "./delivery/circuit-breaker.js";
