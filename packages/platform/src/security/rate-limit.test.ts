@@ -93,3 +93,17 @@ describe("run quota management", () => {
     });
   });
 });
+
+describe("rate limit peek", () => {
+  it("reports the next decision without recording a request", () => {
+    let now = 0;
+    const limiter = new RateLimiter({ limit: 1, windowMs: 1000, clock: () => now });
+    expect(limiter.peek("key")).toMatchObject({ allowed: true, remaining: 1 });
+    expect(limiter.peek("key")).toMatchObject({ allowed: true, remaining: 1 });
+    expect(limiter.consume("key").allowed).toBe(true);
+    now = 999;
+    expect(limiter.peek("key")).toMatchObject({ allowed: false, remaining: 0, retryAfterSeconds: 1 });
+    now = 1000;
+    expect(limiter.peek("key").allowed).toBe(true);
+  });
+});

@@ -122,7 +122,11 @@ runs for one occurrence mean the key was not derived from the occurrence
 fresh key per attempt). A past occurrence with no run means the claim never
 succeeded; re-triggering the same occurrence is safe because the claim
 returns the original run once it exists.
-Ownership challenges live at most 24 hours (TTL 60–86400 seconds, default 900) and expire exclusively: a proof presented at exactly `expiresAt` is expired. An expired proof is rejected and the challenge moves to the terminal `expired` state; renewal issues a fresh challenge and token and moves the previous challenge to `revoked` (or `expired` when its lifetime already lapsed), so expired proof material is never revived. A target counts as verified only through a challenge verified while current. Audit actions `target.ownership_challenge.created`, `.renewed`, `.verified`, and `.revoked` trace each transition.
+Ownership challenges live at most 24 hours (TTL 60–86400 seconds, default 900) and expire exclusively: a proof presented at exactly `expiresAt` is expired. An expired proof is rejected and the challenge moves to the terminal `expired` state; renewal issues a fresh challenge and token and moves the previous challenge to `revoked` (or `expired` when its lifetime already lapsed), so expired proof material is never revived. A target counts as verified only through a challenge verified while current. Audit actions `target.ownership_challenge.created`, `.renewed`, `.verified`, and `.revoked` trace each transition. Renewal resends proof material, so it is limited to 5 successful renewals per organization, target, and method in a rolling one-hour window. Missing, foreign, verified, and revoked challenges never spend quota; an over-limit renewal changes no state, is audited as `target.ownership_challenge.resend_rate_limited`, and fails with HTTP 429 and `retryAfterSeconds`.
+
+DNS ownership verification resolves the TXT records at `_rampspec-challenge.<target hostname>` and accepts the challenge when one record value equals the issued token. Publish the token as the whole TXT value, then call `POST /v1/ownership-challenges/{verificationId}/verify-dns`. Only `dns_txt` challenges qualify, and IP-literal origins cannot use DNS verification. Each lookup is bounded: a 5 second timeout, at most 32 records, and at most 1,024 bytes per record. A missing record, a lookup failure, or a timeout changes no state, so the request can be retried until the challenge expires. The evidence hash commits to the record name and matched value; the token is never stored.
+
+Targets are archived with `DELETE /v1/targets/{targetId}` and restored with `POST /v1/targets/{targetId}/restore`. Archival is idempotent, keeps the target and its historical reports readable, and clears any current verification. An archived target refuses new work: corridors cannot be created or re-enabled, and ownership challenges cannot be created, renewed, or verified (`target_archived`, HTTP 409). Restoring returns the target to `pending_verification`, so ownership must be proven again. Audit actions `target.archived` and `target.restored` trace each transition.
 
 ## Target probe outbound network policy
 
@@ -152,6 +156,10 @@ so the probe defends against DNS rebinding before it connects:
   (`reachable: false`, `status: null`) and the run records a failed
   `target-reachable` finding. The probe response shape is unchanged, so no
   OpenAPI or migration change is required for this policy.
+
+## Report finding detail
+
+`GET /v1/reference-runs/{runId}/findings/{findingId}` returns one finding of a run report, with the report ID, run ID, generation time, and evidence manifest hash that bind it, without downloading the rest of the report or the probe. Reports record each finding's `id` and `status` in report order. Finding IDs are at most 128 characters of `[A-Za-z0-9._-]` and must start with a letter or digit; a malformed ID returns 400. An unknown finding, an unknown run, a run from another organization, and a run without a report all return the same 404, so the endpoint never reveals whether another tenant's run exists.
 
 ## Webhook delivery circuit breakers
 

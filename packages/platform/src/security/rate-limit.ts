@@ -56,6 +56,36 @@ export class RateLimiter {
     this.clock = options.clock ?? Date.now;
   }
 
+  /**
+   * Reports the decision `consume` would make for `key` without recording a
+   * request, so callers can reject early and spend quota only after the
+   * guarded work succeeds.
+   */
+  public peek(key: string): RateLimitDecision {
+    const now = this.clock();
+    const active = (this.windows.get(key) ?? []).filter(
+      (timestamp) => timestamp > now - this.windowMs,
+    );
+    if (active.length >= this.limit) {
+      const resetMs = active[0]! + this.windowMs;
+      return {
+        allowed: false,
+        limit: this.limit,
+        remaining: 0,
+        resetEpochSeconds: Math.ceil(resetMs / 1000),
+        retryAfterSeconds: Math.max(1, Math.ceil((resetMs - now) / 1000)),
+      };
+    }
+    const oldest = active[0] ?? now;
+    return {
+      allowed: true,
+      limit: this.limit,
+      remaining: this.limit - active.length,
+      resetEpochSeconds: Math.ceil((oldest + this.windowMs) / 1000),
+      retryAfterSeconds: 0,
+    };
+  }
+
   public consume(key: string): RateLimitDecision {
     const now = this.clock();
     const active = (this.windows.get(key) ?? []).filter(
