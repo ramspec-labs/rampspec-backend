@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { RateLimiter } from "../security/rate-limit.js";
 import {
   InMemoryOwnershipRepository,
+  OwnershipResendRateLimitedError,
   OwnershipService,
   type OwnershipAudit,
 } from "./ownership.js";
@@ -310,5 +312,96 @@ describe("ownership challenge renewal", () => {
       "target.ownership_challenge.created",
       "target.ownership_challenge.verified",
     ]);
+  });
+});
+
+describe("ownership challenge resend rate limit", () => {
+  function limitedService(limit = 2, audit?: OwnershipAudit) {
+    let now = new Date("2026-09-12T18:00:00.000Z");
+    const clock = () => now;
+    const repository = new InMemoryOwnershipRepository();
+    const service = new OwnershipService({
+      ...(audit === undefined ? {} : { audit }),
+      clock,
+      repository,
+      resendLimiter: new RateLimiter({
+        clock: () => clock().getTime(),
+        limit,
+        windowMs: 60_000,
+      }),
+    });
+    return {
+      repository,
+      service,
+      setNow: (value: string) => {
+        now = new Date(value);
+      },
+    };
+  }
+
+  it("allows renewals up to the limit and rejects the next one without state changes", async () => {
+    const { repository, service } = limitedService(2);
+    const first = await service.create({ organizationId, targetId, method: "dns_txt" });
+    const second = await service.renew(organizationId, first.challenge.id);
+    const third = await service.renew(organizationId, second.challenge.id);
+    const before = await repository.list(third.challenge.organizationId, third.challenge.targetId);
+
+    const rejected = service.renew(organizationId, third.challenge.id);
+    await expect(rejected).rejects.toBeInstanceOf(OwnershipResendRateLimitedError);
+    await expect(rejected).rejects.toMatchObject({ retryAfterSeconds: 60, status: 429 });
+
+    const after = await repository.list(third.challenge.organizationId, third.challenge.targetId);
+    expect(after).toEqual(before);
+    expect((await service.verify(organizationId, third.challenge.id, third.token)).status).toBe("verified");
+  });
+
+  it("reopens the window exactly when the oldest renewal ages out", async () => {
+    const { service, setNow } = limitedService(1);
+    const first = await service.create({ organizationId, targetId, method: "dns_txt" });
+    const second = await service.renew(organizationId, first.challenge.id);
+    setNow("2026-09-12T18:00:59.999Z");
+    await expect(service.renew(organizationId, second.challenge.id)).rejects.toThrow("rate limit");
+    setNow("2026-09-12T18:01:00.000Z");
+    const third = await service.renew(organizationId, second.challenge.id);
+    expect(third.challenge.status).toBe("pending");
+  });
+
+  it("does not spend quota on missing, foreign, verified, or revoked challenges", async () => {
+    const { service } = limitedService(1);
+    const created = await service.create({ organizationId, targetId, method: "well_known" });
+    await expect(service.renew(otherOrganizationId, created.challenge.id)).rejects.toThrow("not found");
+    await expect(service.renew(organizationId, "verification_00000000-0000-4000-8000-000000000009")).rejects.toThrow("not found");
+    await service.revoke(organizationId, created.challenge.id);
+    await expect(service.renew(organizationId, created.challenge.id)).rejects.toThrow("revoked");
+    const fresh = await service.create({ organizationId, targetId, method: "well_known" });
+    const renewed = await service.renew(organizationId, fresh.challenge.id);
+    expect(renewed.previous.status).toBe("revoked");
+  });
+
+  it("isolates quota by organization, target, and method", async () => {
+    const { service } = limitedService(1);
+    const dns = await service.create({ organizationId, targetId, method: "dns_txt" });
+    const wellKnown = await service.create({ organizationId, targetId, method: "well_known" });
+    const foreign = await service.create({ organizationId: otherOrganizationId, targetId, method: "dns_txt" });
+    const renewedDns = await service.renew(organizationId, dns.challenge.id);
+    await expect(service.renew(organizationId, renewedDns.challenge.id)).rejects.toThrow("rate limit");
+    expect((await service.renew(organizationId, wellKnown.challenge.id)).challenge.method).toBe("well_known");
+    expect((await service.renew(otherOrganizationId, foreign.challenge.id)).challenge.organizationId).toBe(otherOrganizationId);
+  });
+
+  it("audits rejected resends and serializes concurrent renewals against the quota", async () => {
+    const actions: string[] = [];
+    const { service } = limitedService(1, { record: (input) => { actions.push(input.action); return Promise.resolve(); } });
+    const created = await service.create({ organizationId, targetId, method: "dns_txt" });
+    const results = await Promise.allSettled([
+      service.renew(organizationId, created.challenge.id),
+      service.renew(organizationId, created.challenge.id),
+    ]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const renewed = results.find((result) => result.status === "fulfilled");
+    expect(renewed).toBeDefined();
+    if (renewed?.status !== "fulfilled") return;
+    await expect(service.renew(organizationId, renewed.value.challenge.id)).rejects.toThrow("rate limit");
+    expect(actions).toContain("target.ownership_challenge.resend_rate_limited");
   });
 });

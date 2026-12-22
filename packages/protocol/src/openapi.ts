@@ -402,6 +402,40 @@ export const openApiDocument = {
           "^verification_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         type: "string",
       },
+      ReportFinding: {
+        additionalProperties: false,
+        properties: {
+          id: {
+            maxLength: 128,
+            pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+            type: "string",
+          },
+          status: {
+            enum: ["pass", "fail", "warning", "skipped", "not_applicable"],
+            type: "string",
+          },
+        },
+        required: ["id", "status"],
+        type: "object",
+      },
+      ReportFindingDetail: {
+        additionalProperties: false,
+        properties: {
+          evidenceManifestHash: { pattern: "^[0-9a-f]{64}$", type: "string" },
+          finding: { $ref: "#/components/schemas/ReportFinding" },
+          generatedAt: { $ref: "#/components/schemas/UtcTimestamp" },
+          reportId: { $ref: "#/components/schemas/ReportId" },
+          runId: { $ref: "#/components/schemas/RunId" },
+        },
+        required: [
+          "evidenceManifestHash",
+          "finding",
+          "generatedAt",
+          "reportId",
+          "runId",
+        ],
+        type: "object",
+      },
       OwnershipChallenge: {
         additionalProperties: false,
         properties: {
@@ -578,6 +612,10 @@ export const openApiDocument = {
                 type: "string",
               },
               findingIds: { items: { type: "string" }, type: "array" },
+              findings: {
+                items: { $ref: "#/components/schemas/ReportFinding" },
+                type: "array",
+              },
               generatedAt: { $ref: "#/components/schemas/UtcTimestamp" },
               reportId: { $ref: "#/components/schemas/ReportId" },
               runId: { $ref: "#/components/schemas/RunId" },
@@ -919,6 +957,42 @@ export const openApiDocument = {
         },
         security: [],
         summary: "Read a reference run",
+        tags: ["Reference runs"],
+      },
+    },
+    "/v1/reference-runs/{runId}/findings/{findingId}": {
+      get: {
+        description:
+          "Returns one finding of a run report without the rest of the report. Unknown, cross-tenant, and report-less runs and unknown findings all return 404; a malformed finding ID returns 400.",
+        operationId: "getReferenceRunFinding",
+        parameters: [
+          { $ref: "#/components/parameters/OrganizationId" },
+          {
+            in: "path",
+            name: "runId",
+            required: true,
+            schema: { $ref: "#/components/schemas/RunId" },
+          },
+          {
+            in: "path",
+            name: "findingId",
+            required: true,
+            schema: {
+              maxLength: 128,
+              pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+              type: "string",
+            },
+          },
+        ],
+        responses: {
+          "200": jsonResponse("Report finding.", {
+            $ref: "#/components/schemas/ReportFindingDetail",
+          }),
+          "400": { $ref: "#/components/responses/Problem" },
+          "404": { $ref: "#/components/responses/Problem" },
+        },
+        security: [],
+        summary: "Read one report finding",
         tags: ["Reference runs"],
       },
     },
@@ -1321,6 +1395,8 @@ export const openApiDocument = {
     },
     "/v1/targets/{targetId}": {
       delete: {
+        description:
+          "Archives the target. Archival is idempotent, keeps the target and its historical reports readable, clears any current verification, and refuses new work: corridors cannot be created or re-enabled and ownership challenges cannot be created, renewed, or verified while the target is archived.",
         operationId: "archiveTarget",
         parameters: [
           ...mutationOperationParameters,
@@ -1455,6 +1531,27 @@ export const openApiDocument = {
         tags: ["Targets"],
       },
     },
+    "/v1/targets/{targetId}/restore": {
+      post: {
+        description:
+          "Returns an archived target to pending_verification. Ownership must be verified again. Restoring a target that is not archived returns it unchanged.",
+        operationId: "restoreTarget",
+        parameters: [
+          ...mutationOperationParameters,
+          { $ref: "#/components/parameters/TargetPathId" },
+        ],
+        responses: {
+          "200": jsonResponse("Target restored.", {
+            $ref: "#/components/schemas/Target",
+          }),
+          "401": { $ref: "#/components/responses/Problem" },
+          "403": { $ref: "#/components/responses/Problem" },
+          "404": { $ref: "#/components/responses/Problem" },
+        },
+        summary: "Restore an archived target",
+        tags: ["Targets"],
+      },
+    },
     "/v1/targets/{targetId}/ownership-challenges": {
       get: {
         operationId: "listOwnershipChallenges",
@@ -1572,7 +1669,7 @@ export const openApiDocument = {
     "/v1/ownership-challenges/{verificationId}/renew": {
       post: {
         description:
-          "Issues a fresh challenge and token for the same target and method and moves the previous challenge to a terminal state. The previous token is never usable again.",
+          "Issues a fresh challenge and token for the same target and method and moves the previous challenge to a terminal state. The previous token is never usable again. Renewals are rate limited per organization, target, and method; only successful renewals spend quota, and an over-limit request changes no state and fails with 429.",
         operationId: "renewOwnershipChallenge",
         parameters: [
           ...mutationOperationParameters,
@@ -1608,8 +1705,32 @@ export const openApiDocument = {
           "403": { $ref: "#/components/responses/Problem" },
           "404": { $ref: "#/components/responses/Problem" },
           "409": { $ref: "#/components/responses/Problem" },
+          "429": { $ref: "#/components/responses/Problem" },
         },
         summary: "Renew an ownership challenge",
+        tags: ["Targets"],
+      },
+    },
+    "/v1/ownership-challenges/{verificationId}/verify-dns": {
+      post: {
+        description:
+          "Verifies a dns_txt challenge by resolving TXT records at _rampspec-challenge.<target hostname> and matching one record value against the challenge token. The lookup is bounded (5 second timeout, at most 32 records of at most 1024 bytes). A missing record, lookup failure, or timeout changes no state. A challenge for an archived target is refused.",
+        operationId: "verifyOwnershipChallengeDns",
+        parameters: [
+          ...mutationOperationParameters,
+          { $ref: "#/components/parameters/VerificationPathId" },
+        ],
+        responses: {
+          "200": jsonResponse("Ownership verified from DNS.", {
+            $ref: "#/components/schemas/OwnershipChallenge",
+          }),
+          "400": { $ref: "#/components/responses/Problem" },
+          "401": { $ref: "#/components/responses/Problem" },
+          "403": { $ref: "#/components/responses/Problem" },
+          "404": { $ref: "#/components/responses/Problem" },
+          "409": { $ref: "#/components/responses/Problem" },
+        },
+        summary: "Verify an ownership challenge from DNS",
         tags: ["Targets"],
       },
     },

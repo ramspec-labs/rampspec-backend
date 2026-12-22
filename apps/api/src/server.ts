@@ -16,6 +16,8 @@ import {
   createSafeRequestLog,
   defaultMetrics,
   generateReport,
+  getReportFinding,
+  isValidFindingId,
   liveness,
   probeTarget,
   QuotaExceededError,
@@ -494,6 +496,36 @@ export function createApiHandler(
           targetOrigin: requireString(record, "targetOrigin"),
         });
         sendJson(response, 201, result);
+        return;
+      }
+      const findingMatch =
+        /^\/v1\/reference-runs\/(run_[0-9a-f-]+)\/findings\/([^/]+)$/u.exec(
+          url.pathname,
+        );
+      if (request.method === "GET" && findingMatch?.[1] && findingMatch[2]) {
+        routeTemplate = "/v1/reference-runs/{runId}/findings/{findingId}";
+        actorClass = "authenticated";
+        const organizationId = request.headers["x-rampspec-organization"];
+        if (typeof organizationId !== "string")
+          throw new Error("X-RampSpec-Organization is required.");
+        const findingId = decodeURIComponent(findingMatch[2]);
+        if (!isValidFindingId(findingId)) throw new Error("Invalid finding ID.");
+        // Cross-tenant, unknown, and report-less runs are indistinguishable.
+        const record = await executor.find(organizationId, findingMatch[1]);
+        const finding = record?.report
+          ? getReportFinding(record.report, findingId)
+          : undefined;
+        if (!record?.report || !finding) {
+          sendJson(response, 404, { status: 404, title: "Finding not found" });
+          return;
+        }
+        sendJson(response, 200, {
+          evidenceManifestHash: record.report.evidenceManifestHash,
+          finding,
+          generatedAt: record.report.generatedAt,
+          reportId: record.report.reportId,
+          runId: record.run.id,
+        });
         return;
       }
       const match = /^\/v1\/reference-runs\/(run_[0-9a-f-]+)(?:\/status)?$/u.exec(

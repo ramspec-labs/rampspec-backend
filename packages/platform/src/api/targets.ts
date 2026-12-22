@@ -68,6 +68,25 @@ export interface TargetRepository {
   updateCorridor(corridor: Corridor): Promise<void>;
 }
 
+/** Raised when new work is requested against an archived target. */
+export class TargetArchivedError extends Error {
+  readonly code = "target_archived";
+  readonly status = 409;
+
+  constructor() {
+    super("Target is archived.");
+    this.name = "TargetArchivedError";
+  }
+}
+
+/**
+ * Refuses new work (corridors, ownership challenges) for an archived target.
+ * Reads of an archived target and its historical reports stay available.
+ */
+export function assertTargetAcceptsWork(target: Target): void {
+  if (target.status === "archived") throw new TargetArchivedError();
+}
+
 export interface TargetAudit { record(input: { readonly action: string; readonly organizationId: string; readonly targetId: string; readonly targetType: string }): Promise<void>; }
 
 function boundedList(values: readonly string[] | undefined, maximum: number, label: string): readonly string[] {
@@ -137,14 +156,35 @@ export class TargetService {
     return target;
   }
 
+  /**
+   * Moves a target to the terminal-for-work `archived` state. Archival is
+   * idempotent, retains the target and every historical report, and drops
+   * any current verification: `verifiedUntil` is cleared so a later restore
+   * must re-prove ownership.
+   */
   async archive(organizationId: string, id: string): Promise<Target> {
     const target = await this.get(organizationId, id);
     if (target.status === "archived") return target;
     const at = this.clock().toISOString();
-    const archived = Object.freeze({ ...target, archivedAt: at, status: "archived" as const, updatedAt: at });
+    const archived = Object.freeze({ ...target, archivedAt: at, status: "archived" as const, updatedAt: at, verifiedUntil: null });
     await this.repository.update(archived);
     await this.audit?.record({ action: "target.archived", organizationId: target.organizationId, targetId: target.id, targetType: "target" });
     return archived;
+  }
+
+  /**
+   * Returns an archived target to `pending_verification`. Restoring a target
+   * that is not archived is a no-op. Ownership must be verified again before
+   * the target counts as verified.
+   */
+  async restore(organizationId: string, id: string): Promise<Target> {
+    const target = await this.get(organizationId, id);
+    if (target.status !== "archived") return target;
+    const at = this.clock().toISOString();
+    const restored = Object.freeze({ ...target, archivedAt: null, status: "pending_verification" as const, updatedAt: at, verifiedUntil: null });
+    await this.repository.update(restored);
+    await this.audit?.record({ action: "target.restored", organizationId: target.organizationId, targetId: target.id, targetType: "target" });
+    return restored;
   }
 
   async createCorridor(input: { readonly organizationId: string; readonly targetId: string; readonly inputAssetId: string; readonly outputAssetId: string; readonly direction: Corridor["direction"]; readonly methods: readonly string[]; readonly metadata?: Readonly<Record<string, unknown>> }): Promise<Corridor> {
@@ -153,6 +193,9 @@ export class TargetService {
     const targetId = parseId("target", input.targetId);
     const inputAssetId = parseId("asset", input.inputAssetId);
     const outputAssetId = parseId("asset", input.outputAssetId);
+    const target = await this.repository.get(organizationId, targetId);
+    if (!target) throw new Error("Target not found.");
+    assertTargetAcceptsWork(target);
     const inputAsset = await this.repository.getAsset(organizationId, inputAssetId);
     const outputAsset = await this.repository.getAsset(organizationId, outputAssetId);
     if (!inputAsset || !outputAsset || inputAsset.targetId !== targetId || outputAsset.targetId !== targetId) throw new Error("Corridor asset not found.");
@@ -170,6 +213,11 @@ export class TargetService {
     const corridor = await this.repository.getCorridor(organization, parseId("corridor", id));
     if (!corridor) throw new Error("Corridor not found.");
     if (corridor.enabled === enabled) return corridor;
+    if (enabled) {
+      const target = await this.repository.get(organization, corridor.targetId);
+      if (!target) throw new Error("Target not found.");
+      assertTargetAcceptsWork(target);
+    }
     const updated = Object.freeze({ ...corridor, enabled });
     await this.repository.updateCorridor(updated);
     await this.audit?.record({ action: enabled ? "corridor.enabled" : "corridor.disabled", organizationId: organization, targetId: corridor.id, targetType: "corridor" });

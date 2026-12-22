@@ -332,3 +332,68 @@ export async function probeTarget(
     clearTimeout(timeout);
   }
 }
+
+/** DNS label prefixed to a target hostname for ownership TXT records. */
+export const OWNERSHIP_DNS_RECORD_PREFIX = "_rampspec-challenge";
+/** Maximum time one ownership TXT lookup may take. */
+export const OWNERSHIP_DNS_TIMEOUT_MS = 5_000;
+/** Maximum TXT records inspected from one lookup; the rest are ignored. */
+export const OWNERSHIP_DNS_MAX_RECORDS = 32;
+/** Maximum bytes of one joined TXT record value; longer values never match. */
+export const OWNERSHIP_DNS_MAX_RECORD_BYTES = 1_024;
+
+/** Resolves TXT records as `node:dns/promises` `resolveTxt` does. */
+export type TxtResolver = (hostname: string) => Promise<string[][]>;
+
+export type OwnershipDnsLookupFailure = "invalid_host" | "lookup_failed" | "timeout";
+
+export type OwnershipDnsLookup =
+  | { readonly ok: true; readonly recordName: string; readonly values: readonly string[] }
+  | { readonly ok: false; readonly reason: OwnershipDnsLookupFailure; readonly recordName: string | null };
+
+/**
+ * The ownership TXT record name for a normalized target origin, or null when
+ * the origin host is an IP literal (DNS ownership needs a hostname).
+ */
+export function ownershipDnsRecordName(normalizedOrigin: string): string | null {
+  let hostname: string;
+  try {
+    hostname = new URL(normalizedOrigin).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  const bare = hostname.startsWith("[") ? hostname.slice(1, -1) : hostname;
+  if (!bare || isIP(bare) !== 0) return null;
+  return `${OWNERSHIP_DNS_RECORD_PREFIX}.${bare.replace(/\.$/u, "")}`;
+}
+
+/**
+ * Looks up the ownership TXT records for a target origin with a bounded
+ * timeout and bounded record count and size. Lookup errors and timeouts are
+ * reported as typed failures, never thrown, and never carry resolver detail.
+ */
+export async function lookupOwnershipTxtRecords(
+  normalizedOrigin: string,
+  options: { readonly resolver: TxtResolver; readonly timeoutMs?: number },
+): Promise<OwnershipDnsLookup> {
+  const recordName = ownershipDnsRecordName(normalizedOrigin);
+  if (!recordName) return { ok: false, reason: "invalid_host", recordName: null };
+  const timeoutMs = positiveBudget(options.timeoutMs, OWNERSHIP_DNS_TIMEOUT_MS);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), timeoutMs);
+  });
+  try {
+    const result = await Promise.race([options.resolver(recordName), timeout]);
+    if (result === "timeout") return { ok: false, reason: "timeout", recordName };
+    const values = result
+      .slice(0, OWNERSHIP_DNS_MAX_RECORDS)
+      .map((chunks) => chunks.join(""))
+      .filter((value) => utf8ByteLength(value) <= OWNERSHIP_DNS_MAX_RECORD_BYTES);
+    return { ok: true, recordName, values: Object.freeze(values) };
+  } catch {
+    return { ok: false, reason: "lookup_failed", recordName };
+  } finally {
+    clearTimeout(timer);
+  }
+}
