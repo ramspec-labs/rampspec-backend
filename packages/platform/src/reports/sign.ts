@@ -83,6 +83,27 @@ export interface ReportVerificationResult {
   readonly signatureValid?: boolean | undefined;
 }
 
+export interface VerificationReceipt {
+  readonly receiptId: string;
+  readonly reportDigest: string;
+  readonly verificationStatus: "valid" | "invalid";
+  readonly signatureValid: boolean;
+  readonly schemaValid: boolean;
+  readonly verifiedAt: string; // ISO 8601 timestamp
+  readonly keyId?: string;
+  readonly activationVersion?: number;
+  readonly errorCount: number;
+  readonly warningCount: number;
+}
+
+export interface SignedVerificationReceipt {
+  readonly algorithm: "ed25519";
+  readonly payload: string;
+  readonly signature: string;
+  readonly keyId?: string;
+  readonly activationVersion?: number;
+}
+
 const DEFAULT_MAX_BUNDLE_BYTES = 1_048_576; // 1MB bounded limit
 
 export function verifyReportBundle(
@@ -234,6 +255,210 @@ export function verifyReportBundle(
     findings,
     schemaValid,
     signatureValid,
+    valid: !hasErrors,
+  };
+}
+
+export function createVerificationReceipt(
+  result: ReportVerificationResult,
+  digest: string,
+  keyId?: string,
+  activationVersion?: number,
+): VerificationReceipt {
+  const errorFindings = result.findings.filter((f) => f.severity === "error");
+  const warningFindings = result.findings.filter((f) => f.severity === "warning");
+  const receiptId = `receipt_${createHash("sha256")
+    .update(`${digest}${Date.now()}`)
+    .digest("hex")
+    .slice(0, 12)}`;
+
+  return Object.freeze({
+    activationVersion,
+    errorCount: errorFindings.length,
+    keyId,
+    receiptId,
+    reportDigest: digest,
+    schemaValid: result.schemaValid ?? false,
+    signatureValid: result.signatureValid ?? false,
+    verificationStatus: result.valid ? "valid" : "invalid",
+    verifiedAt: new Date().toISOString(),
+    warningCount: warningFindings.length,
+  });
+}
+
+export function signVerificationReceipt(
+  receipt: VerificationReceipt,
+  privateKey: KeyObject,
+  metadata?: SignatureMetadata,
+): SignedVerificationReceipt {
+  const payload = JSON.stringify(receipt);
+  const signature = sign(null, Buffer.from(payload), privateKey).toString(
+    "base64url",
+  );
+
+  return Object.freeze({
+    algorithm: "ed25519",
+    ...(metadata?.keyId !== undefined ? { keyId: metadata.keyId } : {}),
+    ...(metadata?.activationVersion !== undefined
+      ? { activationVersion: metadata.activationVersion }
+      : {}),
+    payload,
+    signature,
+  });
+}
+
+export function verifySignedReceipt(
+  signed: SignedVerificationReceipt,
+  publicKey: KeyObject,
+): boolean {
+  if (signed.algorithm !== "ed25519") return false;
+  try {
+    return verify(
+      null,
+      Buffer.from(signed.payload),
+      publicKey,
+      Buffer.from(signed.signature, "base64url"),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export interface VerifySignedReceiptInput {
+  readonly signed: SignedVerificationReceipt;
+  readonly maxPayloadBytes?: number;
+  readonly resolveKey?: (keyRef: string | undefined) => KeyObject | undefined;
+}
+
+export interface SignedReceiptVerificationResult {
+  readonly valid: boolean;
+  readonly receipt?: VerificationReceipt;
+  readonly findings: readonly VerificationFinding[];
+}
+
+const DEFAULT_MAX_RECEIPT_BYTES = 4096; // 4KB bounded limit for receipt payload
+
+export function verifyAndParseSignedReceipt(
+  input: VerifySignedReceiptInput,
+): SignedReceiptVerificationResult {
+  const findings: VerificationFinding[] = [];
+  const maxBytes = input.maxPayloadBytes ?? DEFAULT_MAX_RECEIPT_BYTES;
+
+  if (!input?.signed) {
+    return {
+      findings: [
+        {
+          code: "INVALID_PAYLOAD_JSON",
+          message: "Malformed signed receipt: missing signed object.",
+          severity: "error",
+        },
+      ],
+      valid: false,
+    };
+  }
+
+  const { signed } = input;
+
+  // Bounded check: payload size
+  if ((signed.payload?.length ?? 0) > maxBytes) {
+    findings.push({
+      code: "BUNDLE_TOO_LARGE",
+      message: `Receipt payload exceeds maximum allowed size of ${maxBytes} bytes.`,
+      severity: "error",
+    });
+    return { findings, valid: false };
+  }
+
+  // Algorithm check
+  if (signed.algorithm !== "ed25519") {
+    findings.push({
+      code: "INVALID_ALGORITHM",
+      message: `Unsupported signature algorithm: ${signed.algorithm}. Only ed25519 is supported.`,
+      severity: "error",
+    });
+  }
+
+  // Parse and validate receipt structure
+  let receipt: VerificationReceipt | undefined;
+  try {
+    if (typeof signed.payload !== "string") {
+      throw new Error("Payload must be a string");
+    }
+    const parsed = JSON.parse(signed.payload) as unknown;
+    if (typeof parsed !== "object" || parsed === null) {
+      throw new Error("Payload must parse to a JSON object");
+    }
+    receipt = parsed as VerificationReceipt;
+
+    // Validate required receipt fields
+    if (
+      !receipt.receiptId ||
+      !receipt.reportDigest ||
+      !receipt.verificationStatus ||
+      !receipt.verifiedAt
+    ) {
+      throw new Error("Receipt missing required fields");
+    }
+  } catch {
+    findings.push({
+      code: "INVALID_PAYLOAD_JSON",
+      message: "Receipt payload is not valid JSON or missing required fields.",
+      severity: "error",
+    });
+  }
+
+  // Key resolution and signature verification
+  let publicKey: KeyObject | undefined;
+  if (input.resolveKey) {
+    publicKey = input.resolveKey(signed.keyId);
+    if (!publicKey) {
+      findings.push({
+        code: "KEY_NOT_FOUND",
+        message: `Signing key '${signed.keyId ?? "unknown"}' could not be resolved.`,
+        severity: "error",
+      });
+    }
+  }
+
+  // Signature verification
+  if (publicKey && signed.algorithm === "ed25519" && receipt) {
+    try {
+      const payloadValid = verifyReport(
+        {
+          algorithm: "ed25519",
+          payload: signed.payload,
+          signature: signed.signature,
+        },
+        publicKey,
+      );
+      if (!payloadValid) {
+        findings.push({
+          code: "INVALID_SIGNATURE",
+          message: "Cryptographic signature verification failed.",
+          severity: "error",
+        });
+      }
+    } catch {
+      findings.push({
+        code: "INVALID_SIGNATURE",
+        message: "Error occurred during signature verification.",
+        severity: "error",
+      });
+    }
+  }
+
+  const hasErrors = findings.some((f) => f.severity === "error");
+  if (!hasErrors && receipt) {
+    findings.push({
+      code: "VALID",
+      message: "Signed verification receipt is valid.",
+      severity: "info",
+    });
+  }
+
+  return {
+    findings,
+    receipt,
     valid: !hasErrors,
   };
 }

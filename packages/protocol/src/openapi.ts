@@ -684,6 +684,36 @@ export const openApiDocument = {
           "^report_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         type: "string",
       },
+      Report: {
+        additionalProperties: false,
+        properties: {
+          createdAt: { $ref: "#/components/schemas/UtcTimestamp" },
+          evidenceManifestHash: {
+            pattern: "^[0-9a-f]{64}$",
+            type: "string",
+          },
+          id: { $ref: "#/components/schemas/ReportId" },
+          organizationId: { $ref: "#/components/schemas/OrganizationId" },
+          reportHash: {
+            pattern: "^[0-9a-f]{64}$",
+            type: "string",
+          },
+          runId: { $ref: "#/components/schemas/RunId" },
+          schemaVersion: { minLength: 1, type: "string" },
+          status: { enum: ["draft", "finalized", "signed"], type: "string" },
+        },
+        required: [
+          "createdAt",
+          "evidenceManifestHash",
+          "id",
+          "organizationId",
+          "reportHash",
+          "runId",
+          "schemaVersion",
+          "status",
+        ],
+        type: "object",
+      },
       RunId: {
         pattern:
           "^run_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
@@ -765,6 +795,48 @@ export const openApiDocument = {
         pattern:
           "^suite_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         type: "string",
+      },
+      VerificationReceipt: {
+        additionalProperties: false,
+        properties: {
+          activationVersion: {
+            oneOf: [{ type: "integer", minimum: 1 }, { type: "null" }],
+          },
+          errorCount: { minimum: 0, type: "integer" },
+          keyId: { oneOf: [{ minLength: 1, type: "string" }, { type: "null" }] },
+          receiptId: { minLength: 1, type: "string" },
+          reportDigest: { pattern: "^[0-9a-f]{64}$", type: "string" },
+          schemaValid: { type: "boolean" },
+          signatureValid: { type: "boolean" },
+          verificationStatus: { enum: ["valid", "invalid"], type: "string" },
+          verifiedAt: { $ref: "#/components/schemas/UtcTimestamp" },
+          warningCount: { minimum: 0, type: "integer" },
+        },
+        required: [
+          "receiptId",
+          "reportDigest",
+          "verificationStatus",
+          "signatureValid",
+          "schemaValid",
+          "verifiedAt",
+          "errorCount",
+          "warningCount",
+        ],
+        type: "object",
+      },
+      SignedVerificationReceipt: {
+        additionalProperties: false,
+        properties: {
+          activationVersion: {
+            oneOf: [{ type: "integer", minimum: 1 }, { type: "null" }],
+          },
+          algorithm: { const: "ed25519", type: "string" },
+          keyId: { oneOf: [{ minLength: 1, type: "string" }, { type: "null" }] },
+          payload: { type: "string" },
+          signature: { type: "string" },
+        },
+        required: ["algorithm", "payload", "signature"],
+        type: "object",
       },
       UtcTimestamp: {
         format: "date-time",
@@ -960,40 +1032,71 @@ export const openApiDocument = {
         tags: ["Reference runs"],
       },
     },
-    "/v1/reference-runs/{runId}/findings/{findingId}": {
-      get: {
-        description:
-          "Returns one finding of a run report without the rest of the report. Unknown, cross-tenant, and report-less runs and unknown findings all return 404; a malformed finding ID returns 400.",
-        operationId: "getReferenceRunFinding",
-        parameters: [
-          { $ref: "#/components/parameters/OrganizationId" },
-          {
-            in: "path",
-            name: "runId",
-            required: true,
-            schema: { $ref: "#/components/schemas/RunId" },
-          },
-          {
-            in: "path",
-            name: "findingId",
-            required: true,
-            schema: {
-              maxLength: 128,
-              pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$",
-              type: "string",
+    "/v1/reports/verify-receipt": {
+      post: {
+        operationId: "verifySignedReceipt",
+        parameters: protectedOperationParameters,
+        requestBody: {
+          content: {
+            "application/json": {
+              schema: {
+                additionalProperties: false,
+                properties: {
+                  signed: { $ref: "#/components/schemas/SignedVerificationReceipt" },
+                },
+                required: ["signed"],
+                type: "object",
+              },
             },
           },
-        ],
+          required: true,
+        },
         responses: {
-          "200": jsonResponse("Report finding.", {
-            $ref: "#/components/schemas/ReportFindingDetail",
+          "200": jsonResponse("Verification receipt validated.", {
+            additionalProperties: false,
+            properties: {
+              findings: {
+                items: {
+                  additionalProperties: false,
+                  properties: {
+                    code: {
+                      enum: [
+                        "VALID",
+                        "INVALID_ALGORITHM",
+                        "BUNDLE_TOO_LARGE",
+                        "INVALID_PAYLOAD_JSON",
+                        "INVALID_SIGNATURE",
+                        "DIGEST_MISMATCH",
+                        "KEY_NOT_FOUND",
+                        "KEY_UNRESOLVED",
+                      ],
+                      type: "string",
+                    },
+                    message: { minLength: 1, type: "string" },
+                    severity: { enum: ["info", "warning", "error"], type: "string" },
+                  },
+                  required: ["code", "message", "severity"],
+                  type: "object",
+                },
+                type: "array",
+              },
+              receipt: {
+                oneOf: [
+                  { $ref: "#/components/schemas/VerificationReceipt" },
+                  { type: "null" },
+                ],
+              },
+              valid: { type: "boolean" },
+            },
+            required: ["valid", "findings"],
+            type: "object",
           }),
           "400": { $ref: "#/components/responses/Problem" },
-          "404": { $ref: "#/components/responses/Problem" },
+          "401": { $ref: "#/components/responses/Problem" },
+          "403": { $ref: "#/components/responses/Problem" },
         },
-        security: [],
-        summary: "Read one report finding",
-        tags: ["Reference runs"],
+        summary: "Verify a signed report verification receipt",
+        tags: ["Reports"],
       },
     },
     "/v1/context": {
@@ -1872,6 +1975,60 @@ export const openApiDocument = {
         tags: ["Targets"],
       },
     },
+    "/v1/reports": {
+      get: {
+        operationId: "listReports",
+        parameters: [
+          ...protectedOperationParameters,
+          { $ref: "#/components/parameters/Cursor" },
+        ],
+        responses: {
+          "200": jsonResponse("A page of reports.", {
+            additionalProperties: false,
+            properties: {
+              items: {
+                items: { $ref: "#/components/schemas/Report" },
+                type: "array",
+              },
+              nextCursor: {
+                oneOf: [
+                  { $ref: "#/components/schemas/OpaqueCursor" },
+                  { type: "null" },
+                ],
+              },
+            },
+            required: ["items", "nextCursor"],
+            type: "object",
+          }),
+          "401": { $ref: "#/components/responses/Problem" },
+        },
+        summary: "List reports",
+        tags: ["Reports"],
+      },
+    },
+    "/v1/reports/{reportId}": {
+      get: {
+        operationId: "getReport",
+        parameters: [
+          ...protectedOperationParameters,
+          {
+            in: "path",
+            name: "reportId",
+            required: true,
+            schema: { $ref: "#/components/schemas/ReportId" },
+          },
+        ],
+        responses: {
+          "200": jsonResponse("Report details.", {
+            $ref: "#/components/schemas/Report",
+          }),
+          "401": { $ref: "#/components/responses/Problem" },
+          "404": { $ref: "#/components/responses/Problem" },
+        },
+        summary: "Get a report",
+        tags: ["Reports"],
+      },
+    },
   },
   security: [{ bearerAuth: [] }],
   servers: [{ url: "https://api.rampspec.dev" }],
@@ -1892,6 +2049,10 @@ export const openApiDocument = {
       description:
         "Verified endpoints, Stellar networks, assets, and corridors.",
       name: "Targets",
+    },
+    {
+      description: "Conformance run reports and evidence.",
+      name: "Reports",
     },
     {
       description: "A constrained, durable SEP-1 reviewer workflow.",
