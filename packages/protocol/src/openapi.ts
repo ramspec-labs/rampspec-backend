@@ -96,6 +96,14 @@ export const openApiDocument = {
         required: true,
         schema: { $ref: "#/components/schemas/SecretReferenceId" },
       },
+      SuiteLockHashPathId: {
+        description:
+          "SHA256 hash of the suite lock (64 hex characters) identifying the specific composition of scenarios and rule packs.",
+        in: "path",
+        name: "lockHash",
+        required: true,
+        schema: { pattern: "^[0-9a-f]{64}$", type: "string" },
+      },
       SessionPathId: {
         in: "path",
         name: "sessionId",
@@ -533,6 +541,50 @@ export const openApiDocument = {
           "^session_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         type: "string",
       },
+      SuiteId: {
+        pattern:
+          "^suite_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        type: "string",
+      },
+      SuiteLock: {
+        additionalProperties: false,
+        properties: {
+          extensions: { additionalProperties: true, type: "object" },
+          lockHash: { pattern: "^[0-9a-f]{64}$", type: "string" },
+          rulePacks: {
+            additionalProperties: {
+              pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+              type: "string",
+            },
+            minProperties: 1,
+            type: "object",
+          },
+          scenarios: {
+            additionalProperties: {
+              pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+              type: "string",
+            },
+            minProperties: 1,
+            type: "object",
+          },
+          schemaVersion: { const: "1.0.0", type: "string" },
+          suiteId: { $ref: "#/components/schemas/SuiteId" },
+          suiteVersion: {
+            pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+            type: "string",
+          },
+        },
+        required: [
+          "schemaVersion",
+          "suiteId",
+          "suiteVersion",
+          "rulePacks",
+          "scenarios",
+          "lockHash",
+        ],
+        title: "RampSpec Suite Lock",
+        type: "object",
+      },
       SessionRevocation: {
         additionalProperties: false,
         properties: {
@@ -684,6 +736,36 @@ export const openApiDocument = {
           "^report_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         type: "string",
       },
+      Report: {
+        additionalProperties: false,
+        properties: {
+          createdAt: { $ref: "#/components/schemas/UtcTimestamp" },
+          evidenceManifestHash: {
+            pattern: "^[0-9a-f]{64}$",
+            type: "string",
+          },
+          id: { $ref: "#/components/schemas/ReportId" },
+          organizationId: { $ref: "#/components/schemas/OrganizationId" },
+          reportHash: {
+            pattern: "^[0-9a-f]{64}$",
+            type: "string",
+          },
+          runId: { $ref: "#/components/schemas/RunId" },
+          schemaVersion: { minLength: 1, type: "string" },
+          status: { enum: ["draft", "finalized", "signed"], type: "string" },
+        },
+        required: [
+          "createdAt",
+          "evidenceManifestHash",
+          "id",
+          "organizationId",
+          "reportHash",
+          "runId",
+          "schemaVersion",
+          "status",
+        ],
+        type: "object",
+      },
       RunId: {
         pattern:
           "^run_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
@@ -766,11 +848,119 @@ export const openApiDocument = {
           "^suite_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         type: "string",
       },
+      VerificationReceipt: {
+        additionalProperties: false,
+        properties: {
+          activationVersion: {
+            oneOf: [{ type: "integer", minimum: 1 }, { type: "null" }],
+          },
+          errorCount: { minimum: 0, type: "integer" },
+          keyId: { oneOf: [{ minLength: 1, type: "string" }, { type: "null" }] },
+          receiptId: { minLength: 1, type: "string" },
+          reportDigest: { pattern: "^[0-9a-f]{64}$", type: "string" },
+          schemaValid: { type: "boolean" },
+          signatureValid: { type: "boolean" },
+          verificationStatus: { enum: ["valid", "invalid"], type: "string" },
+          verifiedAt: { $ref: "#/components/schemas/UtcTimestamp" },
+          warningCount: { minimum: 0, type: "integer" },
+        },
+        required: [
+          "receiptId",
+          "reportDigest",
+          "verificationStatus",
+          "signatureValid",
+          "schemaValid",
+          "verifiedAt",
+          "errorCount",
+          "warningCount",
+        ],
+        type: "object",
+      },
+      SignedVerificationReceipt: {
+        additionalProperties: false,
+        properties: {
+          activationVersion: {
+            oneOf: [{ type: "integer", minimum: 1 }, { type: "null" }],
+          },
+          algorithm: { const: "ed25519", type: "string" },
+          keyId: { oneOf: [{ minLength: 1, type: "string" }, { type: "null" }] },
+          payload: { type: "string" },
+          signature: { type: "string" },
+        },
+        required: ["algorithm", "payload", "signature"],
+        type: "object",
+      },
       UtcTimestamp: {
         format: "date-time",
         pattern:
           "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
         type: "string",
+      },
+      AuditEventId: {
+        pattern:
+          "^audit_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        type: "string",
+      },
+      AuditEvent: {
+        additionalProperties: false,
+        properties: {
+          action: { minLength: 1, type: "string" },
+          actorId: { minLength: 1, type: "string" },
+          actorType: {
+            enum: ["user", "service_account", "system"],
+            type: "string",
+          },
+          id: { $ref: "#/components/schemas/AuditEventId" },
+          metadata: {
+            additionalProperties: {
+              oneOf: [
+                { type: "string" },
+                { type: "number" },
+                { type: "boolean" },
+                { type: "null" },
+              ],
+            },
+            type: "object",
+          },
+          metadataHash: { pattern: "^[0-9a-f]{64}$", type: "string" },
+          occurredAt: { $ref: "#/components/schemas/UtcTimestamp" },
+          organizationId: { $ref: "#/components/schemas/OrganizationId" },
+          requestId: { $ref: "#/components/schemas/RequestId" },
+          targetId: { minLength: 1, type: "string" },
+          targetType: { minLength: 1, type: "string" },
+          traceId: { oneOf: [{ type: "string" }, { type: "null" }] },
+        },
+        required: [
+          "id",
+          "action",
+          "actorId",
+          "actorType",
+          "metadata",
+          "metadataHash",
+          "occurredAt",
+          "organizationId",
+          "requestId",
+          "targetId",
+          "targetType",
+        ],
+        type: "object",
+      },
+      PaginatedAuditEvents: {
+        additionalProperties: false,
+        properties: {
+          events: {
+            items: { $ref: "#/components/schemas/AuditEvent" },
+            type: "array",
+          },
+          nextCursor: {
+            oneOf: [
+              { $ref: "#/components/schemas/OpaqueCursor" },
+              { type: "null" },
+            ],
+          },
+        },
+        required: ["events", "nextCursor"],
+        type: "object",
       },
     },
     securitySchemes: {
@@ -960,40 +1150,71 @@ export const openApiDocument = {
         tags: ["Reference runs"],
       },
     },
-    "/v1/reference-runs/{runId}/findings/{findingId}": {
-      get: {
-        description:
-          "Returns one finding of a run report without the rest of the report. Unknown, cross-tenant, and report-less runs and unknown findings all return 404; a malformed finding ID returns 400.",
-        operationId: "getReferenceRunFinding",
-        parameters: [
-          { $ref: "#/components/parameters/OrganizationId" },
-          {
-            in: "path",
-            name: "runId",
-            required: true,
-            schema: { $ref: "#/components/schemas/RunId" },
-          },
-          {
-            in: "path",
-            name: "findingId",
-            required: true,
-            schema: {
-              maxLength: 128,
-              pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$",
-              type: "string",
+    "/v1/reports/verify-receipt": {
+      post: {
+        operationId: "verifySignedReceipt",
+        parameters: protectedOperationParameters,
+        requestBody: {
+          content: {
+            "application/json": {
+              schema: {
+                additionalProperties: false,
+                properties: {
+                  signed: { $ref: "#/components/schemas/SignedVerificationReceipt" },
+                },
+                required: ["signed"],
+                type: "object",
+              },
             },
           },
-        ],
+          required: true,
+        },
         responses: {
-          "200": jsonResponse("Report finding.", {
-            $ref: "#/components/schemas/ReportFindingDetail",
+          "200": jsonResponse("Verification receipt validated.", {
+            additionalProperties: false,
+            properties: {
+              findings: {
+                items: {
+                  additionalProperties: false,
+                  properties: {
+                    code: {
+                      enum: [
+                        "VALID",
+                        "INVALID_ALGORITHM",
+                        "BUNDLE_TOO_LARGE",
+                        "INVALID_PAYLOAD_JSON",
+                        "INVALID_SIGNATURE",
+                        "DIGEST_MISMATCH",
+                        "KEY_NOT_FOUND",
+                        "KEY_UNRESOLVED",
+                      ],
+                      type: "string",
+                    },
+                    message: { minLength: 1, type: "string" },
+                    severity: { enum: ["info", "warning", "error"], type: "string" },
+                  },
+                  required: ["code", "message", "severity"],
+                  type: "object",
+                },
+                type: "array",
+              },
+              receipt: {
+                oneOf: [
+                  { $ref: "#/components/schemas/VerificationReceipt" },
+                  { type: "null" },
+                ],
+              },
+              valid: { type: "boolean" },
+            },
+            required: ["valid", "findings"],
+            type: "object",
           }),
           "400": { $ref: "#/components/responses/Problem" },
-          "404": { $ref: "#/components/responses/Problem" },
+          "401": { $ref: "#/components/responses/Problem" },
+          "403": { $ref: "#/components/responses/Problem" },
         },
-        security: [],
-        summary: "Read one report finding",
-        tags: ["Reference runs"],
+        summary: "Verify a signed report verification receipt",
+        tags: ["Reports"],
       },
     },
     "/v1/context": {
@@ -1819,6 +2040,84 @@ export const openApiDocument = {
         tags: ["Targets"],
       },
     },
+    "/v1/audit-events": {
+      get: {
+        operationId: "listAuditEvents",
+        parameters: [
+          ...protectedOperationParameters,
+          { $ref: "#/components/parameters/Cursor" },
+          {
+            description: "Filter by actor identifier.",
+            in: "query",
+            name: "actor_id",
+            required: false,
+            schema: { minLength: 1, type: "string" },
+          },
+          {
+            description: "Filter by action.",
+            in: "query",
+            name: "action",
+            required: false,
+            schema: { minLength: 1, type: "string" },
+          },
+          {
+            description: "Filter by target resource identifier.",
+            in: "query",
+            name: "target_id",
+            required: false,
+            schema: { minLength: 1, type: "string" },
+          },
+          {
+            description: "Filter by target resource type.",
+            in: "query",
+            name: "target_type",
+            required: false,
+            schema: { minLength: 1, type: "string" },
+          },
+          {
+            description:
+              "Filter by start of time window (inclusive, ISO 8601 UTC).",
+            in: "query",
+            name: "start_time",
+            required: false,
+            schema: {
+              format: "date-time",
+              pattern:
+                "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+              type: "string",
+            },
+          },
+          {
+            description: "Filter by end of time window (inclusive, ISO 8601 UTC).",
+            in: "query",
+            name: "end_time",
+            required: false,
+            schema: {
+              format: "date-time",
+              pattern:
+                "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+              type: "string",
+            },
+          },
+          {
+            description: "Maximum number of events per page (1-1000, default 100).",
+            in: "query",
+            name: "limit",
+            required: false,
+            schema: { maximum: 1000, minimum: 1, type: "integer" },
+          },
+        ],
+        responses: {
+          "200": jsonResponse("A page of audit events.", {
+            $ref: "#/components/schemas/PaginatedAuditEvents",
+          }),
+          "400": { $ref: "#/components/responses/Problem" },
+          "401": { $ref: "#/components/responses/Problem" },
+        },
+        summary: "List audit events",
+        tags: ["Audit"],
+      },
+    },
     "/v1/secret-references/{secretReferenceId}": {
       delete: {
         operationId: "deleteSecretReference",
@@ -1872,6 +2171,27 @@ export const openApiDocument = {
         tags: ["Targets"],
       },
     },
+    "/v1/suite-locks/{lockHash}": {
+      get: {
+        operationId: "resolveSuiteLock",
+        parameters: [
+          ...protectedOperationParameters,
+          { $ref: "#/components/parameters/SuiteLockHashPathId" },
+        ],
+        responses: {
+          "200": jsonResponse(
+            "Suite lock with complete rule and scenario versions.",
+            { $ref: "#/components/schemas/SuiteLock" },
+          ),
+          "400": { $ref: "#/components/responses/Problem" },
+          "401": { $ref: "#/components/responses/Problem" },
+          "403": { $ref: "#/components/responses/Problem" },
+          "404": { $ref: "#/components/responses/Problem" },
+        },
+        summary: "Resolve a suite lock by hash",
+        tags: ["Suite Locks"],
+      },
+    },
   },
   security: [{ bearerAuth: [] }],
   servers: [{ url: "https://api.rampspec.dev" }],
@@ -1894,8 +2214,16 @@ export const openApiDocument = {
       name: "Targets",
     },
     {
+      description: "Conformance run reports and evidence.",
+      name: "Reports",
+    },
+    {
       description: "A constrained, durable SEP-1 reviewer workflow.",
       name: "Reference runs",
+    },
+    {
+      description: "Resolve suite locks to their complete specifications.",
+      name: "Suite Locks",
     },
   ],
 } as const;
